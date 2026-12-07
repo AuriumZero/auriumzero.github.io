@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Plan two paychecks against recurring bills: a monthly checklist, a payment calendar and a debt snowball. Runs in the browser; data stays on your device.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Plan weekly, every-two-weeks or monthly paychecks against recurring bills: a monthly checklist, a payment calendar and a debt snowball. Runs in the browser; data stays on your device.">
 <title>Paycheck & Bill Planner</title>
+<meta name="claude:search" content="A household budget planner with a monthly bill checklist, a payment calendar that shows bills and paydays, a half-month paycheck split and a debt snowball payoff chart. People set how often each person is paid, tick bills off as paid, link bills to debts and skip a month when needed. A clean ledger look in light and dark, like a bill tracker or budgeting app.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Hanken+Grotesk:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
@@ -129,6 +130,13 @@ td.linked { font-size: 13px; white-space: normal; min-width: 180px; line-height:
 .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
 .chip em { font-style: normal; font-family: var(--f-mono); font-size: 11px; color: var(--muted) }
 .chip.auto { background: var(--accent-soft) }
+.payday { display: flex; flex-direction: column; font-size: 11.5px; line-height: 1.25; padding: 2px 5px; border-radius: 4px; outline: 1px solid var(--accent); color: var(--accent); font-weight: 600; min-width: 0 }
+.payday span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.payday em { font-style: normal; font-family: var(--f-mono); font-size: 11px }
+.days2 { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap }
+.days2 input { width: 3.6em }
+.cell-hint { font-size: 12px; color: var(--warn); padding: 0 8px }
+.edit input[type="date"] { font-family: var(--f-mono); font-size: 13px }
 .chip.paid { background: transparent; color: var(--muted); text-decoration: line-through; outline: 1px dashed var(--line) }
 .chip.late { background: var(--bad-soft) }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; padding: 10px 16px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line) }
@@ -197,7 +205,8 @@ tr.target .rank { background: var(--accent); color: var(--accent-fg) }
   .monthnav { margin-left: 0 }
   .bar-in { gap: 10px }
   .cal .day { min-height: 64px; padding: 3px }
-  .chip span { display: none }
+  .chip span, .payday span { display: none }
+  .payday { align-items: center; padding: 2px }
   .chip { align-items: center; padding: 2px }
   .chip em { color: var(--fg) }
   .cal .dtot { display: none }
@@ -241,6 +250,14 @@ const MODE = "public"; // "private" = Claude artifact db store, "public" = this 
 
 /* ---------- state ---------- */
 const EMPTY = () => ({ version: 1, people: [], bills: [], debts: [], extra: 0, method: "snowball", splitDay: 15, paid: {}, applied: {}, skipped: {} });
+const FREQ = {
+  weekly: { label: "Weekly", per: 52 / 12, step: 7 },
+  biweekly: { label: "Every 2 weeks", per: 26 / 12, step: 14 },
+  semimonthly: { label: "Twice a month", per: 2 },
+  monthly: { label: "Monthly", per: 1 }
+};
+const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+const clampDay = v => Math.min(31, Math.max(1, Math.round(num(v)) || 1));
 let S = null;          // current state, null until loaded
 let ready = false;
 const ui = { view: "month", ym: ymOf(new Date()) };
@@ -261,7 +278,14 @@ const monthShort = (y, m) => new Date(y, m, 1).toLocaleString("en-US", { month: 
 function normalize(s) {
   // Deep copy first: saved data arrives frozen (read-only), so editing it in place would silently do nothing.
   const b = Object.assign(EMPTY(), JSON.parse(JSON.stringify(s || {})));
-  b.people = (b.people || []).map(p => ({ id: p.id || uid("p"), name: p.name || "", monthly: num(p.monthly) }));
+  // Older saves stored one monthly figure; they become two equal paychecks on the 1st and 15th, which is how the totals already worked.
+  b.people = (b.people || []).map(p => ({
+    id: p.id || uid("p"), name: p.name || "",
+    freq: FREQ[p.freq] ? p.freq : "semimonthly",
+    amount: p.amount != null ? num(p.amount) : num(p.monthly) / 2,
+    anchor: isoRe.test(p.anchor || "") ? p.anchor : "",
+    day1: clampDay(p.day1 ?? 1), day2: clampDay(p.day2 ?? 15)
+  }));
   b.bills = (b.bills || []).map(x => ({ id: x.id || uid("b"), name: x.name || "", amount: num(x.amount), day: Math.min(31, Math.max(1, Math.round(num(x.day)) || 1)), autopay: !!x.autopay, notes: x.notes || "", debtId: x.debtId || "" }));
   b.debts = (b.debts || []).map(d => ({ id: d.id || uid("d"), name: d.name || "", balance: num(d.balance), min: num(d.min), apr: num(d.apr) }));
   b.extra = num(b.extra); b.splitDay = Math.min(28, Math.max(2, Math.round(num(b.splitDay)) || 15));
@@ -407,18 +431,39 @@ function lateness(ym, bill) {
   if (ym === cur && dueDay(bill, ym) < now.getDate()) return "late";
   return "due";
 }
+function avgMonthly(p) { return p.amount * FREQ[p.freq].per }
+/* Day numbers in the month a person is paid, or null when weekly or
+   every-2-weeks pay has no payday picked yet. */
+function payDays(p, ym) {
+  const last = daysIn(ym), { y, m } = ymParts(ym);
+  if (p.freq === "semimonthly") return [...new Set([Math.min(p.day1, last), Math.min(p.day2, last)])].sort((a, b) => a - b);
+  if (p.freq === "monthly") return [Math.min(p.day1, last)];
+  if (!p.anchor) return null;
+  const [ay, am, ad] = p.anchor.split("-").map(Number), a = Date.UTC(ay, am - 1, ad) / 864e5, step = FREQ[p.freq].step, out = [];
+  for (let d = 1; d <= last; d++) { const diff = Date.UTC(y, m - 1, d) / 864e5 - a; if (((diff % step) + step) % step === 0) out.push(d) }
+  return out;
+}
+function incomeFor(ym) {
+  const sd = S.splitDay; let first = 0, second = 0;
+  const people = S.people.map(p => {
+    const days = payDays(p, ym);
+    if (!days) { const avg = avgMonthly(p); first += avg / 2; second += avg / 2; return { p, days: null, total: avg } }
+    for (const d of days) { if (d < sd) first += p.amount; else second += p.amount }
+    return { p, days, total: days.length * p.amount };
+  });
+  return { people, first, second, total: first + second, avg: S.people.reduce((a, p) => a + avgMonthly(p), 0) };
+}
 function summary(ym) {
-  const income = S.people.reduce((a, p) => a + p.monthly, 0);
-  const perCheck = income / 2;
+  const inc = incomeFor(ym), income = inc.total;
   const active = S.bills.filter(b => !isSkipped(ym, b.id)), skippedList = S.bills.filter(b => isSkipped(ym, b.id));
   const bills = active.reduce((a, b) => a + b.amount, 0);
   const first = active.filter(b => dueDay(b, ym) < S.splitDay), second = active.filter(b => dueDay(b, ym) >= S.splitDay);
   const sum = arr => arr.reduce((a, b) => a + b.amount, 0);
   const unpaid = arr => sum(arr.filter(b => !isPaid(ym, b.id)));
   return {
-    income, perCheck, bills, after: income - bills,
+    inc, income, bills, after: income - bills,
     first, second, firstBills: sum(first), secondBills: sum(second),
-    firstLeft: perCheck - sum(first), secondLeft: perCheck - sum(second),
+    firstLeft: inc.first - sum(first), secondLeft: inc.second - sum(second),
     firstUnpaid: unpaid(first), secondUnpaid: unpaid(second), unpaid: unpaid(active),
     active, skippedList, skippedAmt: sum(skippedList)
   };
@@ -476,7 +521,7 @@ function renderOnboard() {
   if (!isEmpty) { el.innerHTML = S._demo ? `<div style="margin-top:14px"><span class="demo-flag">Showing example numbers. Clear them in Setup when you’re ready to enter your own.</span></div>` : ""; return }
   el.innerHTML = `<div class="onboard">
     <div><h2>Start with your paychecks and bills</h2>
-    <p>Add each person’s monthly take-home pay, then every recurring bill with its amount and due day. The checklist, calendar and paycheck split fill in from there.</p></div>
+    <p>Add each person’s take-home pay and how often they’re paid, then every recurring bill with its amount and due day. The checklist, calendar and paycheck split fill in from there.</p></div>
     <div class="acts"><button class="txt-btn primary" data-act="go-setup">Add income and bills</button>${MODE === "public" ? `<button class="txt-btn" data-act="demo">Load example household</button>` : ""}</div>
   </div>`;
 }
@@ -488,14 +533,20 @@ function renderMonth() {
   const paidCount = S.bills.filter(b => isPaid(ym, b.id)).length;
 
   const ledger = `<dl class="ledger">
-    ${S.people.map(p => `<div><dt>${esc(p.name || "Income")} · monthly</dt><dd>${money(p.monthly)}<small>${money(p.monthly / 2)} per paycheck</small></dd></div>`).join("")}
-    <div><dt>Household income</dt><dd>${money(sm.income)}<small>${money(sm.perCheck)} per pay period</small></dd></div>
+    ${sm.inc.people.map(({ p, days, total }) => `<div><dt>${esc(p.name || "Income")} · ${FREQ[p.freq].label.toLowerCase()}</dt><dd>${money(total)}<small>${days ? `${days.length} paycheck${days.length === 1 ? "" : "s"} of ${money(p.amount)}` : `About this much a month. Pick a payday in Setup.`}</small></dd></div>`).join("")}
+    <div><dt>Income this month</dt><dd>${money(sm.income)}<small>${sm.income > sm.inc.avg + 1 ? `Extra-paycheck month. A typical month is ${money(sm.inc.avg)}.` : sm.income < sm.inc.avg - 1 ? `A typical month is ${money(sm.inc.avg)}.` : `${sm.inc.people.reduce((a, x) => a + (x.days ? x.days.length : 0), 0)} paychecks`}</small></dd></div>
     <div><dt>Bills this month</dt><dd>${money(sm.bills)}<small>${sm.skippedList.length ? `${sm.skippedList.length} skipped (${money(sm.skippedAmt)})` : `${S.bills.length} recurring`}</small></dd></div>
-    <div><dt>After bills</dt><dd class="${sm.after < 0 ? "neg" : ""}">${money(sm.after)}<small>left to budget each month</small></dd></div>
+    <div><dt>After bills</dt><dd class="${sm.after < 0 ? "neg" : ""}">${money(sm.after)}<small>left to budget this month</small></dd></div>
     <div><dt>Still to pay</dt><dd>${money(sm.unpaid)}<small>${sm.active.length - paidCount} of ${sm.active.length} bills open</small></dd></div>
   </dl>`;
 
-  const half = (title, range, bills, left, unpaid, list) => {
+  const payIn = (lo, hi) => sm.inc.people.map(({ p, days }) => {
+    const nm = esc(p.name || "Unnamed");
+    if (!days) return `${nm} (no payday picked)`;
+    const n = days.filter(d => d >= lo && d <= hi).length;
+    return n ? `${nm} ×${n}` : "";
+  }).filter(Boolean).join(", ") || "no paychecks";
+  const half = (title, range, bills, left, unpaid, list, pay, lo, hi) => {
     const total = list.reduce((a, b) => a + b.amount, 0), done = total - unpaid;
     const pct = total ? Math.round(done / total * 100) : 0;
     return `<article class="half">
@@ -503,16 +554,16 @@ function renderMonth() {
       <div class="half-figs">
         <div><span>Bills due</span><b>${money(bills)}</b></div>
         <div><span>Still to pay</span><b>${money(unpaid)}</b></div>
-        <div><span>Left from check</span><b class="${left < 0 ? "neg" : ""}">${money(left)}</b></div>
+        <div><span>Left from pay</span><b class="${left < 0 ? "neg" : ""}">${money(left)}</b></div>
       </div>
       <div class="meter" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${title} paid"><i style="width:${pct}%"></i></div>
-      <div class="meter-cap">${pct}% paid · one paycheck of ${money(sm.perCheck)} covers this half</div>
+      <div class="meter-cap">${pct}% paid · ${money(pay)} in pay lands in these days: ${payIn(lo, hi)}</div>
     </article>`;
   };
   const mon = new Date(ymParts(ym).y, ymParts(ym).m - 1, 1).toLocaleString("en-US", { month: "short" });
   const halves = `<div class="halves">
-    ${half("First paycheck", `${mon} 1–${sd - 1}`, sm.firstBills, sm.firstLeft, sm.firstUnpaid, sm.first)}
-    ${half("Second paycheck", `${mon} ${sd}–${last}`, sm.secondBills, sm.secondLeft, sm.secondUnpaid, sm.second)}
+    ${half("First half", `${mon} 1–${sd - 1}`, sm.firstBills, sm.firstLeft, sm.firstUnpaid, sm.first, sm.inc.first, 1, sd - 1)}
+    ${half("Second half", `${mon} ${sd}–${last}`, sm.secondBills, sm.secondLeft, sm.secondUnpaid, sm.second, sm.inc.second, sd, last)}
   </div>`;
 
   // checklist
@@ -543,12 +594,15 @@ function renderMonth() {
   let cells = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(d => `<div class="dow">${d}</div>`).join("");
   const prevDays = new Date(y, m - 1, 0).getDate();
   for (let i = 0; i < first; i++) cells += `<div class="day out"><div class="dnum"><b>${prevDays - first + 1 + i}</b></div></div>`;
+  const payOn = {};
+  for (const { p, days } of sm.inc.people) for (const d of days || []) (payOn[d] = payOn[d] || []).push(p);
   for (let d = 1; d <= last; d++) {
     const list = (byDay[d] || []).sort((a, b) => b.amount - a.amount);
+    const pays = (payOn[d] || []).map(p => `<span class="payday" title="Payday: ${esc(p.name || "Unnamed")} · ${money(p.amount, true)}"><span>${esc(p.name || "Payday")}</span><em>+${money(p.amount)}</em></span>`).join("");
     const tot = list.reduce((a, b) => a + b.amount, 0);
     cells += `<div class="day${isCur && d === now.getDate() ? " today" : ""}${d === sd ? " split" : ""}">
       <div class="dnum"><b>${d}</b>${tot ? `<span class="dtot">${money(tot)}</span>` : ""}</div>
-      ${list.map(b => { const st = lateness(ym, b); return `<button class="chip ${st === "paid" ? "paid" : st === "skipped" ? "skipped" : st === "late" ? "late" : b.autopay ? "auto" : ""}" data-bill="${b.id}" data-toggle="1" title="${esc(b.name)} · ${money(b.amount, true)} · ${st === "paid" ? "paid, click to unmark" : st === "skipped" ? "skipped this month, click to undo the skip" : "click to mark paid"}"><span>${esc(b.name)}</span><em>${money(b.amount)}</em></button>` }).join("")}
+      ${pays}${list.map(b => { const st = lateness(ym, b); return `<button class="chip ${st === "paid" ? "paid" : st === "skipped" ? "skipped" : st === "late" ? "late" : b.autopay ? "auto" : ""}" data-bill="${b.id}" data-toggle="1" title="${esc(b.name)} · ${money(b.amount, true)} · ${st === "paid" ? "paid, click to unmark" : st === "skipped" ? "skipped this month, click to undo the skip" : "click to mark paid"}"><span>${esc(b.name)}</span><em>${money(b.amount)}</em></button>` }).join("")}
     </div>`;
   }
   const trailing = (7 - ((first + last) % 7)) % 7;
@@ -556,7 +610,7 @@ function renderMonth() {
   const calendar = `<section class="panel" aria-labelledby="cal-h">
     <div class="panel-head"><div><h2 id="cal-h">Payment calendar</h2><div class="sub">Tap a payment to mark it paid. Bills due on the 29th–31st land on the last day of shorter months.</div></div></div>
     <div class="cal">${cells}</div>
-    <div class="legend"><span><i style="background:var(--accent-soft)"></i>Autopay</span><span><i style="background:var(--warn-soft)"></i>Pay manually</span><span><i style="background:var(--bad-soft)"></i>Past due</span><span><i style="outline:1px dashed var(--muted)"></i>Paid</span><span><i style="outline:1px dotted var(--warn)"></i>Skipped</span><span><i style="background:var(--warn)"></i>Second pay period starts</span></div>
+    <div class="legend"><span><i style="background:var(--accent-soft)"></i>Autopay</span><span><i style="background:var(--warn-soft)"></i>Pay manually</span><span><i style="background:var(--bad-soft)"></i>Past due</span><span><i style="outline:1px dashed var(--muted)"></i>Paid</span><span><i style="outline:1px dotted var(--warn)"></i>Skipped</span><span><i style="outline:1px solid var(--accent)"></i>Payday</span><span><i style="background:var(--warn)"></i>Second half starts</span></div>
   </section>`;
 
   el.innerHTML = ledger + halves + `<div class="grid2">${checklist}${calendar}</div>`;
@@ -683,19 +737,26 @@ function linkedBills(debtId) {
 }
 function renderSetup() {
   const el = document.getElementById("view-setup");
-  const inc = S.people.reduce((a, p) => a + p.monthly, 0), bills = S.bills.reduce((a, b) => a + b.amount, 0);
+  const inc = S.people.reduce((a, p) => a + avgMonthly(p), 0), bills = S.bills.reduce((a, b) => a + b.amount, 0), thisMo = incomeFor(ymOf(new Date())).total;
+  const payCell = p => p.freq === "weekly" || p.freq === "biweekly"
+    ? `<input type="date" id="p-anchor-${p.id}" data-k="people" data-id="${p.id}" data-f="anchor" value="${p.anchor}" aria-label="A recent payday">${p.anchor ? "" : `<div class="cell-hint">Pick any recent payday</div>`}`
+    : p.freq === "semimonthly"
+      ? `<span class="days2">Days <input class="n" id="p-d1-${p.id}" data-k="people" data-id="${p.id}" data-f="day1" value="${p.day1}" inputmode="numeric" aria-label="First payday of the month"> and <input class="n" id="p-d2-${p.id}" data-k="people" data-id="${p.id}" data-f="day2" value="${p.day2}" inputmode="numeric" aria-label="Second payday of the month"></span>`
+      : `<span class="days2">Day <input class="n" id="p-d1-${p.id}" data-k="people" data-id="${p.id}" data-f="day1" value="${p.day1}" inputmode="numeric" aria-label="Payday of the month"></span>`;
   const sortedBills = S.bills.map((b, i) => ({ b, i })).sort((a, c) => a.b.day - c.b.day || a.i - c.i);
   el.innerHTML = `<div class="setup">
-    <section class="panel"><div class="panel-head"><div><h2>Income</h2><div class="sub">Monthly take-home pay. Each paycheck is half of this.</div></div></div>
-      <div class="tbl-wrap"><table class="edit"><thead><tr><th>Name</th><th class="r">Monthly</th><th class="r">Per paycheck</th><th></th></tr></thead><tbody>
-      ${S.people.map(p => `<tr><td><input id="p-name-${p.id}" data-k="people" data-id="${p.id}" data-f="name" value="${esc(p.name)}" placeholder="Name" aria-label="Name"></td>
-        <td><input class="n" id="p-mo-${p.id}" data-k="people" data-id="${p.id}" data-f="monthly" value="${p.monthly || ""}" inputmode="decimal" aria-label="Monthly income"></td>
-        <td class="r amt">${money(p.monthly / 2)}</td><td><button class="rm" data-rm="people" data-id="${p.id}" aria-label="Remove ${esc(p.name)}">×</button></td></tr>`).join("")}
-      </tbody><tfoot><tr><td>Total</td><td class="r amt">${money(inc)}</td><td class="r amt">${money(inc / 2)}</td><td></td></tr></tfoot></table></div>
+    <section class="panel"><div class="panel-head"><div><h2>Income</h2><div class="sub">Take-home pay per paycheck. Weekly and every-2-weeks pay counts forward from a payday you pick, so months with an extra paycheck show it.</div></div></div>
+      <div class="tbl-wrap"><table class="edit"><thead><tr><th>Name</th><th>How often</th><th class="r">Per paycheck</th><th>Payday</th><th class="r">Typical month</th><th></th></tr></thead><tbody>
+      ${S.people.map(p => `<tr><td style="min-width:120px"><input id="p-name-${p.id}" data-k="people" data-id="${p.id}" data-f="name" value="${esc(p.name)}" placeholder="Name" aria-label="Name"></td>
+        <td style="min-width:150px"><select id="p-freq-${p.id}" data-k="people" data-id="${p.id}" data-f="freq" aria-label="How often ${esc(p.name)} is paid">${Object.entries(FREQ).map(([k, v]) => `<option value="${k}"${p.freq === k ? " selected" : ""}>${v.label}</option>`).join("")}</select></td>
+        <td style="width:130px"><input class="n" id="p-amt-${p.id}" data-k="people" data-id="${p.id}" data-f="amount" value="${p.amount || ""}" inputmode="decimal" aria-label="Take-home per paycheck"></td>
+        <td style="min-width:170px">${payCell(p)}</td>
+        <td class="r amt">${money(avgMonthly(p))}</td><td><button class="rm" data-rm="people" data-id="${p.id}" aria-label="Remove ${esc(p.name)}">×</button></td></tr>`).join("")}
+      </tbody><tfoot><tr><td>Total</td><td colspan="3" class="muted" style="font-weight:400">${money(thisMo)} this month</td><td class="r amt">${money(inc)}</td><td></td></tr></tfoot></table></div>
       <div class="add-row"><button class="txt-btn" data-add="people">Add a person</button></div></section>
 
     <section class="panel"><div class="panel-head"><div><h2>Recurring bills</h2><div class="sub">${S.bills.length} bills · ${money(bills, true)} a month</div></div>
-      <label class="field" style="flex-direction:row;align-items:center;gap:8px">Second pay period starts on day <input id="splitDay" class="mono" style="width:4.5em" inputmode="numeric" value="${S.splitDay}"></label></div>
+      <label class="field" style="flex-direction:row;align-items:center;gap:8px">Second half of the month starts on day <input id="splitDay" class="mono" style="width:4.5em" inputmode="numeric" value="${S.splitDay}"></label></div>
       <div class="tbl-wrap"><table class="edit"><thead><tr><th class="r">Amount</th><th>Bill or payee</th><th class="r">Due day</th><th>Autopay</th><th>Pays down debt</th><th>Notes</th><th></th></tr></thead><tbody>
       ${sortedBills.map(({ b }) => `<tr>
         <td style="width:120px"><input class="n" id="b-amt-${b.id}" data-k="bills" data-id="${b.id}" data-f="amount" value="${b.amount || ""}" inputmode="decimal" aria-label="Amount"></td>
@@ -737,7 +798,7 @@ document.addEventListener("click", e => {
   if (t.dataset.toggle) { const id = t.dataset.bill; if (isSkipped(ui.ym, id)) { setSkipped(ui.ym, id, false); commit() } else togglePaid(ui.ym, id, !isPaid(ui.ym, id)); return }
   if (t.dataset.skip) { setSkipped(ui.ym, t.dataset.skip, !isSkipped(ui.ym, t.dataset.skip)); commit(); return }
   if (t.dataset.add) {
-    const k = t.dataset.add, item = k === "people" ? { id: uid("p"), name: "", monthly: 0 } : k === "bills" ? { id: uid("b"), name: "", amount: 0, day: 1, autopay: false, notes: "" } : { id: uid("d"), name: "", balance: 0, min: 0, apr: 0 };
+    const k = t.dataset.add, item = k === "people" ? { id: uid("p"), name: "", freq: "biweekly", amount: 0, anchor: "", day1: 1, day2: 15 } : k === "bills" ? { id: uid("b"), name: "", amount: 0, day: 1, autopay: false, notes: "" } : { id: uid("d"), name: "", balance: 0, min: 0, apr: 0 };
     S[k].push(item); commit();
     const f = document.getElementById((k === "people" ? "p-name-" : k === "bills" ? "b-amt-" : "d-name-") + item.id); if (f) f.focus();
     return;
@@ -774,6 +835,17 @@ document.addEventListener("change", e => {
     r.onload = () => { try { S = normalize(JSON.parse(r.result)); commit() } catch (err) { setStatus("That file isn’t a backup from this app. Choose the .json file you exported.", true) } };
     r.readAsText(t.files[0]); return;
   }
+  if (t.dataset.k === "people") {
+    const item = S.people.find(x => x.id === t.dataset.id); if (!item) return;
+    const f = t.dataset.f;
+    if (f === "freq") { const avg = avgMonthly(item); item.freq = FREQ[t.value] ? t.value : "semimonthly"; item.amount = round2(avg / FREQ[item.freq].per) } // keep the monthly total the same when switching
+    else if (f === "anchor") item.anchor = isoRe.test(t.value) ? t.value : "";
+    else if (f === "day1" || f === "day2") item[f] = clampDay(t.value);
+    else if (f === "name") item.name = t.value.trim();
+    else item.amount = Math.max(0, num(t.value));
+    if (S._demo) delete S._demo;
+    commit(); return;
+  }
   if (t.dataset.k) {
     const item = S[t.dataset.k].find(x => x.id === t.dataset.id); if (!item) return;
     const f = t.dataset.f;
@@ -783,10 +855,14 @@ document.addEventListener("change", e => {
   }
 });
 
+function lastFriday() {
+  const d = new Date(); d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 function demoData() {
   // Example household for the public demo. Not real figures.
   return {
-    people: [{ name: "Alex", monthly: 4800 }, { name: "Sam", monthly: 3400 }],
+    people: [{ name: "Alex", freq: "weekly", amount: 1110, anchor: lastFriday() }, { name: "Sam", freq: "biweekly", amount: 1570, anchor: lastFriday() }],
     bills: [
       { name: "Rent", amount: 1950, day: 1, autopay: false }, { name: "Car insurance", amount: 210, day: 3, autopay: true },
       { name: "Internet", amount: 80, day: 6, autopay: true }, { name: "Music streaming", amount: 12, day: 8, autopay: true },
